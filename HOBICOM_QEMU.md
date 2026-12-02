@@ -297,7 +297,7 @@ GPIO DIR/OUTへの書き込みのたびに実効SCL/SDA値を計算してbitbang
 
 ### 8. Windows EXE ビルド (GitHub Actions)
 
-MSYS2 + MinGW64 でのビルド時に発生した問題と対処:
+MSYS2 (当時は MinGW64、2026-12 から UCRT64) でのビルド時に発生した問題と対処:
 
 | 問題 | 対処 |
 |------|------|
@@ -310,7 +310,7 @@ MSYS2 + MinGW64 でのビルド時に発生した問題と対処:
 
 ### ローカルWindowsビルド (MSYS2)
 
-1. MSYS2 MinGW64 をインストール
+1. MSYS2 をインストールし、UCRT64 のシェルを開く
 2. 必要パッケージをインストール (build-win.yml の install リスト参照)
 3. QEMU 9.2.3 をクローン: `git clone --depth=1 --branch v9.2.3 https://github.com/qemu/qemu.git qemu-src`
 4. `bash build_local.sh qemu-src` を実行

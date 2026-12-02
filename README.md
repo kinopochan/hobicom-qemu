@@ -33,7 +33,7 @@ ninja qemu-system-sh4eb
 ### Windows
 
 - GitHub Actions の `Build Windows EXE` が、`qemu-system-sh4eb.exe` と DLL 一式を artifact として作る
-- 手元でビルドするときは MSYS2 (MinGW64) で `bash build_local.sh qemu-src`。
+- 手元でビルドするときは MSYS2 の UCRT64 シェルで `bash build_local.sh qemu-src`。
   必要なパッケージは `.github/workflows/build-win.yml` の install の並びを参照
 
 ## 動かす
