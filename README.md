@@ -32,7 +32,10 @@ ninja qemu-system-sh4eb
 
 ### Windows
 
-- GitHub Actions の `Build Windows EXE` が、`qemu-system-sh4eb.exe` と DLL 一式を artifact として作る
+- **ビルド済みのもの:** [Releases](https://github.com/kinopochan/hobicom-qemu/releases) の
+  `qemu-hobicom-win64-*.zip`。`qemu-system-sh4eb.exe` と DLL 一式、起動 ROM の `sdboot.bin`、
+  起動の例の `hobicom.bat` が入っている。`sd.img` を同じフォルダに置いて `hobicom.bat` を動かす
+- GitHub Actions の `Build Windows EXE` も、push のたびに同じものを artifact として作る
 - 手元でビルドするときは MSYS2 の UCRT64 シェルで `bash build_local.sh qemu-src`。
   必要なパッケージは `.github/workflows/build-win.yml` の install の並びを参照
 

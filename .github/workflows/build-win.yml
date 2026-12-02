@@ -3,12 +3,15 @@ name: Build Windows EXE
 on:
   push:
     branches: [main, hobicom-artix]
+    tags: ['v*']          # v で始まるタグを push すると Releases に zip を置く
   pull_request:
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write     # Releases を作るため
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +33,7 @@ jobs:
             mingw-w64-ucrt-x86_64-python-setuptools
             git
             diffutils
+            zip
 
       - name: Clone QEMU 9.2.3
         shell: msys2 {0}
@@ -65,3 +69,23 @@ jobs:
         with:
           name: qemu-hobicom-win64
           path: dist/
+
+      # ---- ここから先はタグ (v*) のときだけ: 配布用の zip を作って Releases に置く ----
+      - name: Make release zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: msys2 {0}
+        run: |
+          D=qemu-hobicom-win64
+          rm -rf "$D" && cp -R dist "$D"
+          cp rom/sdboot.bin tools/win/hobicom.bat LICENSE NOTICE.md README.md "$D/"
+          cp -R LICENSES "$D/"
+          zip -r "qemu-hobicom-win64-${GITHUB_REF_NAME}.zip" "$D"
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "qemu-hobicom-win64-${GITHUB_REF_NAME}.zip" \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
