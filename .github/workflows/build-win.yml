@@ -1,0 +1,78 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main, hobicom-artix]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-glib2
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-pixman
+            mingw-w64-x86_64-libslirp
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-python-pip
+            mingw-w64-x86_64-python-setuptools
+            git
+            diffutils
+
+      - name: Clone QEMU 9.2.3
+        shell: msys2 {0}
+        run: |
+          git clone --depth=1 --branch v9.2.3 https://github.com/qemu/qemu.git qemu-src
+          cd qemu-src
+          git submodule update --init --recursive
+
+      - name: Apply hobicom patch
+        shell: msys2 {0}
+        run: sh tools/apply-patch.sh qemu-src
+
+      - name: Build
+        shell: msys2 {0}
+        run: |
+          cd qemu-src
+          mkdir build-win && cd build-win
+          ../configure \
+            --target-list=sh4eb-softmmu \
+            --enable-sdl \
+            --enable-slirp \
+            --disable-docs \
+            --disable-gtk \
+            --disable-guest-agent
+          ninja qemu-system-sh4eb.exe
+
+      - name: Collect artifacts
+        shell: msys2 {0}
+        run: |
+          mkdir dist
+          cp qemu-src/build-win/qemu-system-sh4eb.exe dist/
+          # 必要なDLLをコピー (objdump -p で確認済み)
+          for dll in SDL2.dll libglib-2.0-0.dll libgio-2.0-0.dll \
+                     libgobject-2.0-0.dll libgmodule-2.0-0.dll \
+                     libbz2-1.dll zlib1.dll libzstd.dll \
+                     libffi-8.dll libintl-8.dll libpcre2-8-0.dll \
+                     libiconv-2.dll libpixman-1-0.dll libslirp-0.dll \
+                     libgcc_s_seh-1.dll libwinpthread-1.dll; do
+            cp /mingw64/bin/$dll dist/ 2>/dev/null || true
+          done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-hobicom-win64
+          path: dist/

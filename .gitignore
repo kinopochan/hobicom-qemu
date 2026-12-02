@@ -1,0 +1,7 @@
+qemu/build/
+qemu/build-win/
+*.o
+*.pyc
+__pycache__/
+qemu/
+emu2413/
