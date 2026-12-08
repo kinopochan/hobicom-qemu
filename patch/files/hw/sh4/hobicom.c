@@ -1433,6 +1433,17 @@ static int fpu_rmode(uint8_t rm)
     }
 }
 
+/* NaN の見分けは実機 (RISC-V / IEEE 754-2008) の規約: 仮数の最上位 (bit22) が 1 なら quiet。
+ * hobicom.c は sh4 ターゲットの中でビルドされるので、softfloat は SH-4 の規約 (bit22 が 1 なら
+ * signaling) にコンパイル時に固定されていて、実機と quiet/signaling が逆になる。既定 NaN も SH-4 の
+ * 0x7FBFFFFF。そこで NaN の入力は softfloat に渡さず、実機の special_detect と同じ判定をここでする。
+ * 実機の演算は NaN を出すときは payload を伝えず、いつも 0x7FC00000 (fpu_sp_compact.sv)。 */
+#define FPU_QNAN 0x7FC00000u
+static inline bool fpu_is_nan(uint32_t u)  { return (u & 0x7f800000u) == 0x7f800000u && (u & 0x7fffffu); }
+static inline bool fpu_is_snan(uint32_t u) { return fpu_is_nan(u) && !(u & 0x400000u); }
+static inline bool fpu_is_inf(uint32_t u)  { return (u & 0x7fffffffu) == 0x7f800000u; }
+static inline bool fpu_is_zero(uint32_t u) { return (u & 0x7fffffffu) == 0; }
+
 static void fpu_compute(HobicomCpu *s)
 {
     float32 a = make_float32(s->fpu_opa);
@@ -1443,9 +1454,31 @@ static void fpu_compute(HobicomCpu *s)
     bool    unsgn = (s->fpu_ctl >> 8) & 1;
     float_status st = { };
     uint32_t r = 0;
+    uint32_t ua = s->fpu_opa, ub = s->fpu_opb, uc = s->fpu_opc;
 
     set_float_rounding_mode(fpu_rmode(sub), &st);
     set_float_detect_tininess(float_tininess_after_rounding, &st);   /* 実機も丸め後で判定 */
+    /* NaN の入力は下で先に片付けるので softfloat が NaN を選ぶことは無いが、念のため既定 NaN を出す
+     * モードにしておく (規則が未設定のまま pickNaN に来ると QEMU ごと止まる) */
+    set_default_nan_mode(true, &st);
+
+    if (op <= 8) {   /* 四則・平方根・積和: NaN 入力は実機の special_detect の順で */
+        int  nin  = (op == 4) ? 1 : (op <= 3) ? 2 : 3;
+        bool snan = fpu_is_snan(ua) || (nin >= 2 && fpu_is_snan(ub)) || (nin >= 3 && fpu_is_snan(uc));
+        bool qnan = fpu_is_nan(ua)  || (nin >= 2 && fpu_is_nan(ub))  || (nin >= 3 && fpu_is_nan(uc));
+        bool infzero = (nin == 3) && ((fpu_is_inf(ua) && fpu_is_zero(ub)) ||
+                                      (fpu_is_zero(ua) && fpu_is_inf(ub)));
+        if (snan || (qnan && infzero)) {   /* sNaN / 0*inf+qNaN は NV */
+            s->fpu_result = FPU_QNAN;
+            s->fpu_status = 0x10;
+            return;
+        }
+        if (qnan) {                         /* qNaN は黙って既定 NaN */
+            s->fpu_result = FPU_QNAN;
+            s->fpu_status = 0;
+            return;
+        }
+    }
 
     switch (op) {
     case 0:  r = float32_val(float32_add(a, b, &st)); break;                   /* fadd */
@@ -1459,8 +1492,6 @@ static void fpu_compute(HobicomCpu *s)
     case 8:  r = float32_val(float32_muladd(a, b, c, float_muladd_negate_c |
                                             float_muladd_negate_result, &st)); break;           /* fnmsub -(a*b-c) */
     case 9: { /* fsgnj */
-        uint32_t ua = s->fpu_opa;
-        uint32_t ub = s->fpu_opb;
         uint32_t sgn;
         switch (sub) {
         case 0:  sgn = ub & 0x80000000u; break;              /* copy */
@@ -1471,10 +1502,12 @@ static void fpu_compute(HobicomCpu *s)
         r = (ua & 0x7fffffffu) | sgn;
         break;
     }
-    case 10: { /* fcmp → RESULT[0] (NaN が混ざれば 0) */
-        float fa = u2f(s->fpu_opa), fb = u2f(s->fpu_opb);
+    case 10: { /* fcmp → RESULT[0] (NaN が混ざれば 0)。le/lt は NaN で NV、eq は sNaN だけ NV */
+        float fa = u2f(ua), fb = u2f(ub);
         int res;
-        if (isnan(fa) || isnan(fb)) {
+        bool anan = fpu_is_nan(ua) || fpu_is_nan(ub);
+        bool asnan = fpu_is_snan(ua) || fpu_is_snan(ub);
+        if (anan) {
             res = 0;
         } else {
             switch (sub) {
@@ -1485,16 +1518,24 @@ static void fpu_compute(HobicomCpu *s)
             }
         }
         r = res ? 1u : 0u;
-        break;
+        s->fpu_result = r;
+        s->fpu_status = ((sub == 2) ? asnan : anan) ? 0x10 : 0;
+        return;
     }
-    case 11: { /* fmax/fmin */
-        float fa = u2f(s->fpu_opa), fb = u2f(s->fpu_opb), v;
-        if (isnan(fa) && isnan(fb)) v = fa;
-        else if (isnan(fa)) v = fb;
-        else if (isnan(fb)) v = fa;
-        else v = (sub & 1) ? ((fa > fb) ? fa : fb) : ((fa < fb) ? fa : fb);
-        r = f2u(v);
-        break;
+    case 11: { /* fmin/fmax (rm 0=min 1=max)。実機と同じく両方 NaN なら既定 NaN、-0 < +0、sNaN で NV */
+        float fa = u2f(ua), fb = u2f(ub);
+        bool lt;
+        if (fpu_is_nan(ua) && fpu_is_nan(ub)) r = FPU_QNAN;
+        else if (fpu_is_nan(ua))              r = ub;
+        else if (fpu_is_nan(ub))              r = ua;
+        else {
+            if (fpu_is_zero(ua) && fpu_is_zero(ub)) lt = (ua >> 31) && !(ub >> 31);
+            else                                    lt = fa < fb;
+            r = (sub & 1) ? (lt ? ub : ua) : (lt ? ua : ub);
+        }
+        s->fpu_result = r;
+        s->fpu_status = (fpu_is_snan(ua) || fpu_is_snan(ub)) ? 0x10 : 0;
+        return;
     }
     case 12: /* fclass */
         r = fpu_fclass(u2f(s->fpu_opa));
@@ -1503,12 +1544,20 @@ static void fpu_compute(HobicomCpu *s)
         r = float32_val(unsgn ? uint32_to_float32(s->fpu_opa, &st)
                               : int32_to_float32((int32_t)s->fpu_opa, &st));
         break;
-    case 14: /* fcvt_f2i: 丸めは rm (raytrace は rm=1 の RTZ)。範囲外と NaN は飽和 (RISC-V と同じ) */
+    case 14: /* fcvt_f2i: 丸めは rm (raytrace は rm=1 の RTZ)。範囲外と NaN は NV で、実機は
+              * 向きによらず符号付き 0x80000000 / 符号無し 0xFFFFFFFF (x86 の無効変換値。RISC-V とは違う) */
         r = unsgn ? float32_to_uint32(a, &st) : (uint32_t)float32_to_int32(a, &st);
+        if (get_float_exception_flags(&st) & float_flag_invalid) {
+            r = unsgn ? 0xFFFFFFFFu : 0x80000000u;
+            set_float_exception_flags(float_flag_invalid, &st);   /* 実機は NV だけ */
+        }
         break;
     default: r = 0; break;
     }
 
+    if (op <= 8 && fpu_is_nan(r)) {   /* 0/0・inf-inf・sqrt(負) 等で出た NaN は実機の既定 NaN に */
+        r = FPU_QNAN;
+    }
     s->fpu_result = r;
     {   /* STATUS [4:0] = NV / DZ / OF / UF / NX */
         int f = get_float_exception_flags(&st);

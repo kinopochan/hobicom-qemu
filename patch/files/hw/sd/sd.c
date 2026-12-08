@@ -117,8 +117,18 @@ typedef struct SDProto {
     } cmd[SDMMC_CMD_MAX], acmd[SDMMC_CMD_MAX];
 } SDProto;
 
+/* ほびこん: ホスト側のまとめ読み (2026-12-09)。SPI の SD は 1 セクタずつ CMD17 で読むので、
+ * blk_pread を 512 バイトごとに呼ぶと 1 回 100µs ほどかかり、9.85MB の辞書で 2 秒ほどが
+ * これだった (ほびこんOS の ANTHYSV)。64KB ずつ先に読んで写す。書き込み・リセット・カードの
+ * 差し替えで捨てる。カードから見える振る舞いは変わらない */
+#define SD_RCACHE_SIZE (64 * KiB)
+
 struct SDState {
     DeviceState parent_obj;
+
+    uint8_t  rcache[SD_RCACHE_SIZE];
+    uint64_t rcache_addr;   /* ホスト側の番地 (bootpart の加算後) */
+    uint32_t rcache_len;    /* 0 = 空 */
 
     /* If true, created by sd_init() for a non-qdevified caller */
     /* TODO purge them with fire */
@@ -828,6 +838,7 @@ static void sd_reset(DeviceState *dev)
     uint64_t sect;
 
     trace_sdcard_reset();
+    sd->rcache_len = 0;
     if (sd->blk) {
         blk_get_geometry(sd->blk, &sect);
     } else {
@@ -883,6 +894,8 @@ static void sd_cardchange(void *opaque, bool load, Error **errp)
     DeviceState *dev = DEVICE(sd);
     SDBus *sdbus;
     bool inserted = sd_get_inserted(sd);
+
+    sd->rcache_len = 0;
     bool readonly = sd_get_readonly(sd);
 
     if (inserted) {
@@ -1046,7 +1059,32 @@ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_read_block(addr, len);
     addr += sd_bootpart_offset(sd);
-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+    if (!sd->blk) {
+        fprintf(stderr, "sd_blk_read: read error on host side\n");
+        return;
+    }
+    if (len <= SD_RCACHE_SIZE / 2) {
+        if (!(sd->rcache_len && addr >= sd->rcache_addr &&
+              addr + len <= sd->rcache_addr + sd->rcache_len)) {
+            uint64_t base = addr & ~(uint64_t)(SD_RCACHE_SIZE - 1);
+            int64_t  end  = blk_getlength(sd->blk);
+            uint32_t n    = SD_RCACHE_SIZE;
+            if (end >= 0 && base + n > (uint64_t)end) {
+                n = (uint64_t)end > base ? (uint32_t)((uint64_t)end - base) : 0;
+            }
+            sd->rcache_len = 0;
+            if (n == 0 || addr + len > base + n ||
+                blk_pread(sd->blk, base, n, sd->rcache, 0) < 0) {
+                goto direct;   /* 端や読めないときは今までどおり */
+            }
+            sd->rcache_addr = base;
+            sd->rcache_len  = n;
+        }
+        memcpy(sd->data, sd->rcache + (addr - sd->rcache_addr), len);
+        return;
+    }
+direct:
+    if (blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
     }
 }
@@ -1055,6 +1093,7 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_write_block(addr, len);
     addr += sd_bootpart_offset(sd);
+    sd->rcache_len = 0;   /* まとめ読みを捨てる */
     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
         fprintf(stderr, "sd_blk_write: write error on host side\n");
     }

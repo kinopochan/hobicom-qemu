@@ -186,6 +186,37 @@ void superh_cpu_do_interrupt(CPUState *cs)
     env->sr |= (1u << SR_BL) | (1u << SR_MD) | (1u << SR_RB);
     env->lock_addr = -1;
 
+    if (env->sh2_mode && do_exp &&
+        (cs->exception_index == 0x180 || cs->exception_index == 0x1a0)) {
+        /*
+         * SH-2 の不当命令 (ほびこん、2026-12-09)。実機 (aquarius-sh2 の decode.v) と SH-2 の
+         * マニュアルどおり、TRAPA と同じ積み方 (SR → PC を R15 へ) で @(VBR + ベクタ×4) へ。
+         *   一般不当命令   ベクタ 4: 積む PC は不当命令自身 (実機は PC-2 = ALU_DECX2)
+         *   スロット不当命令 ベクタ 6: 積む PC は遅延分岐の飛び先 (実機は PC そのまま = ALU_THRUX)
+         * 前は SH-4 の形 (SSR/SPC に退避して VBR + 0x100) になっていて、自前の VBR で
+         * 不当命令を受けるプログラム (Forth の THROW) が暴走した。
+         */
+        uint32_t ret = env->pc;
+        int vec = 4;
+        if (cs->exception_index == 0x1a0) {
+            vec = 6;
+            if ((env->flags & TB_FLAG_DELAY_SLOT_COND) && !env->delayed_cond) {
+                ret = env->pc + 2;          /* bt/s・bf/s が飛ばない: 遅延スロットの次 */
+            } else {
+                ret = env->delayed_pc;      /* 飛ぶ: 分岐先 */
+            }
+        }
+        env->flags &= ~TB_FLAG_DELAY_SLOT_MASK;
+        env->expevt = cs->exception_index;
+        env->gregs[15] -= 4;
+        cpu_stl_data(env, env->gregs[15], env->ssr);
+        env->gregs[15] -= 4;
+        cpu_stl_data(env, env->gregs[15], ret);
+        cpu_write_sr(env, env->ssr);        /* 元の SR に戻す (BL 等を落とす。SH-2 は SR を変えない) */
+        env->pc = cpu_ldl_data(env, env->vbr + vec * 4);
+        return;
+    }
+
     if (env->flags & TB_FLAG_DELAY_SLOT_MASK) {
         /* Branch instruction should be executed again before delay slot. */
         env->spc -= 2;

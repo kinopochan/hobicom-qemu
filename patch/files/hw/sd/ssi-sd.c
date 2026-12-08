@@ -65,6 +65,13 @@ struct ssi_sd_state {
     int32_t response_pos;
     int32_t stopping;
     SDBus sdbus;
+    /* ほびこん: CMD17/18 のデータは 512 バイトを最初にまとめてカードから受け取り、ここから返す
+     * (2026-12-09)。1 バイトずつ sdbus_read_byte → sd_read_byte を通すと 1 バイト 0.3µs ほどで、
+     * 9.85MB の辞書読みで 3 秒ほどがこれだった。返す値と CRC16 は 1 バイトずつのときと同じ。
+     * CMD16 でブロック長を 512 以外にされたら使わない (ほびこんの firmware は CMD16 を使わない) */
+    uint8_t blkbuf[512];
+    bool blk_prefetched;
+    bool blklen_not_512;
 };
 
 #define TYPE_SSI_SD "ssi-sd"
@@ -123,6 +130,7 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
     if (s->mode >= SSI_SD_PREP_DATA && s->mode <= SSI_SD_DATA_CRC16) {
         if (val == 0x4c) {
             s->mode = SSI_SD_CMD;
+            s->blk_prefetched = false;
             /* There must be at least one byte delay before the card responds */
             s->stopping = 1;
         }
@@ -171,6 +179,9 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
             request.cmd = s->cmd;
             request.arg = ldl_be_p(s->cmdarg);
             DPRINTF("CMD%d arg 0x%08x\n", s->cmd, request.arg);
+            if (s->cmd == 16) {
+                s->blklen_not_512 = (request.arg != 512);
+            }
             s->arglen = sdbus_do_command(&s->sdbus, &request, longresp);
             if (s->arglen <= 0) {
                 s->arglen = 1;
@@ -293,8 +304,23 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
          * the CRC, but a link probe that verifies it (hobicom sdboot's CMD9
          * SEND_CSD check) needs it right. */
         s->crc16 = 0;
+        s->blk_prefetched = false;
+        if ((s->cmd == 17 || s->cmd == 18) && !s->blklen_not_512 &&
+            sdbus_data_ready(&s->sdbus)) {
+            sdbus_read_data(&s->sdbus, s->blkbuf, 512);
+            s->crc16 = crc_ccitt_false(0, s->blkbuf, 512);
+            s->blk_prefetched = true;
+        }
         return SSI_TOKEN_SINGLE;
     case SSI_SD_DATA_READ:
+        if (s->blk_prefetched) {
+            val = s->blkbuf[s->read_bytes++];
+            if (s->read_bytes == 512) {
+                s->blk_prefetched = false;
+                s->mode = SSI_SD_DATA_CRC16;
+            }
+            return val;
+        }
         val = sdbus_read_byte(&s->sdbus);
         s->read_bytes++;
         s->crc16 = crc_ccitt_false(s->crc16, (uint8_t *)&val, 1);
@@ -406,6 +432,8 @@ static void ssi_sd_reset(DeviceState *dev)
     s->arglen = 0;
     s->response_pos = 0;
     s->stopping = 0;
+    s->blk_prefetched = false;
+    s->blklen_not_512 = false;
 }
 
 static void ssi_sd_class_init(ObjectClass *klass, void *data)

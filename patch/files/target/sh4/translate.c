@@ -470,6 +470,12 @@ static void _decode_opc(DisasContext * ctx)
     fprintf(stderr, "Translating opcode 0x%04x\n", ctx->opcode);
 #endif
 
+    /* SH-2 (ほびこん) には FPU 命令が無い (FPU は 0x02000060 の MMIO)。実機 (aquarius-sh2) は
+     * FFxx を不当命令にするので、Fxxx は SH-4 の FPU 命令として実行せずに不当命令にする */
+    if ((ctx->tbflags & TB_FLAG_SH2_MODE) && (ctx->opcode & 0xf000) == 0xf000) {
+        goto do_illegal;
+    }
+
     switch (ctx->opcode) {
     case 0x0019: /* div0u */
         tcg_gen_movi_i32(cpu_sr_m, 0);
