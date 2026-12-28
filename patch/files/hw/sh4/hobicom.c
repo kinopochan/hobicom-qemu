@@ -392,6 +392,8 @@ typedef struct {
     uint32_t fpu_opa, fpu_opb, fpu_opc, fpu_result;
     uint16_t fpu_ctl;
     uint8_t  fpu_status;
+    bool     fpu_ready;       /* fpu_sp_wb.sv の wb_ready。リセットで 0、一度演算すれば 1 */
+    bool     fpu_warned;      /* 演算前の RESULT 読みを知らせた (リセットごとに 1 回) */
 
     /* CORDIC (vhdl-extras 互換): 0x02000080-0x0200008C
      *   X/Y は Q2.30 signed fixed、Z は brads (2^32=2π)。
@@ -678,11 +680,22 @@ static void hobicom_cpu_reset_one(HobicomCpu *c)
     c->cs->halted = qatomic_read(&c->held);
 }
 
+/* FPU のリセット (fpu_sp_wb.sv の rst)。システムのリセットと RESET[0] だけで、KILL (MRES) では
+ * 消えない (hobicom_top.v の RST / RSTn) */
+static void hobicom_fpu_reset(HobicomCpu *c)
+{
+    c->fpu_opa = c->fpu_opb = c->fpu_opc = c->fpu_result = 0;
+    c->fpu_ctl = 0;
+    c->fpu_status = 0;
+    c->fpu_ready = c->fpu_warned = false;
+}
+
 /* メールボックスの RESET[0] が変わったとき、対象の CPU 自身の文脈でリセットし直す
  * (別の vCPU の MMIO から直接触らない)。held=1 ならリセットのまま止め、0 なら起動 ROM
  * から走り出す。実機の「RESET の間はリセットに保つ、解除で 0 番地から」と同じ。 */
 static void hobicom_cpu_hold_work(CPUState *cs, run_on_cpu_data data)
 {
+    hobicom_fpu_reset(data.host_ptr);
     hobicom_cpu_reset_one(data.host_ptr);
 }
 
@@ -717,6 +730,7 @@ static void hobicom_cpu_reset(void *opaque)
     s->irq_pend   = 0;
     for (int i = 0; i < s->ncpu; i++) {
         s->cpus[i].held = false;
+        hobicom_fpu_reset(&s->cpus[i]);
         hobicom_cpu_reset_one(&s->cpus[i]);
     }
 }
@@ -1376,7 +1390,7 @@ static const MemoryRegionOps spi_ops = {
  *   +0x04 OPB    (IEEE 754 single, R/W)
  *   +0x08 OPC    (IEEE 754 single, R/W)  — FMA 家族の C オペランド
  *   +0x0C CTL    W: [3:0]=op, [6:4]=rmode or sub-op, [8]=unsigned flag
- *                R: [3:0]=op, [6:4]=sub, [8]=ready (QEMU では常時 1)
+ *                R: [3:0]=op, [6:4]=sub, [8]=ready (リセット後、一度演算するまで 0)
  *   +0x10 RESULT R: float 結果 / W: 書き込みで再計算トリガー (OPA-C そのまま)
  *   +0x14 STATUS R: [4:0]=IEEE flags (NV/DZ/OF/UF/NX). QEMU では 0 固定。
  *   +0x18-0x1F   reserved (読み出しは 0)
@@ -1391,7 +1405,7 @@ static const MemoryRegionOps spi_ops = {
  *  13 fcvt_i2f (CTL[8]=unsigned)
  *  14 fcvt_f2i (CTL[8]=unsigned; RTZ 切り捨て)
  *
- * QEMU は即座に計算して格納、ready は常時 1。
+ * QEMU は即座に計算して格納するので、一度演算すれば ready はずっと 1。
  * ====================================================== */
 static inline uint32_t f2u(float f) { union { float f; uint32_t u; } x; x.f = f; return x.u; }
 static inline float u2f(uint32_t u) { union { float f; uint32_t u; } x; x.u = u; return x.f; }
@@ -1488,9 +1502,11 @@ static void fpu_compute(HobicomCpu *s)
     case 4:  r = float32_val(float32_sqrt(a, &st)); break;                     /* fsqrt */
     case 5:  r = float32_val(float32_muladd(a, b, c, 0, &st)); break;          /* fmadd   a*b+c */
     case 6:  r = float32_val(float32_muladd(a, b, c, float_muladd_negate_c, &st)); break;       /* fmsub   a*b-c */
-    case 7:  r = float32_val(float32_muladd(a, b, c, float_muladd_negate_result, &st)); break;  /* fnmadd -(a*b+c) */
-    case 8:  r = float32_val(float32_muladd(a, b, c, float_muladd_negate_c |
-                                            float_muladd_negate_result, &st)); break;           /* fnmsub -(a*b-c) */
+    /* 7 / 8 は実機と同じく足す前に符号を反転する (fpu_sp_compact.sv の prod_sign / add_sign)。結果を
+     * 反転すると、ちょうど 0 のときの符号と、上向き・下向きの丸めが実機と違ってしまう */
+    case 7:  r = float32_val(float32_muladd(a, b, c, float_muladd_negate_product |
+                                            float_muladd_negate_c, &st)); break;                /* fnmadd -(a*b)-c */
+    case 8:  r = float32_val(float32_muladd(a, b, c, float_muladd_negate_product, &st)); break; /* fnmsub -(a*b)+c */
     case 9: { /* fsgnj */
         uint32_t sgn;
         switch (sub) {
@@ -1579,9 +1595,11 @@ static void fpu_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     case 0x0C: /* CTL: op/sub/unsigned をラッチして演算トリガー */
         s->fpu_ctl = (uint16_t)(val & 0x1ff);
         fpu_compute(s);
+        s->fpu_ready = true;
         break;
     case 0x10: /* RESULT 書き込みも再トリガー (OPA-C そのまま) */
         fpu_compute(s);
+        s->fpu_ready = true;
         break;
     case 0x14: /* STATUS: W1C 相当だが QEMU では 0 固定なので無視 */
     default:
@@ -1596,8 +1614,16 @@ static uint64_t fpu_read(void *opaque, hwaddr addr, unsigned size)
     case 0x00: return s->fpu_opa;
     case 0x04: return s->fpu_opb;
     case 0x08: return s->fpu_opc;
-    case 0x0C: return (uint64_t)s->fpu_ctl | (1u << 8); /* ready 常時 1 */
-    case 0x10: return s->fpu_result;
+    case 0x0C: return (uint64_t)(s->fpu_ctl & 0x7f) | (s->fpu_ready ? 1u << 8 : 0);
+    case 0x10:
+        /* 実機は wb_ready が 1 になるまで ACK を返さないので、リセット後に一度も演算せずに読むと
+         * CPU が止まる。QEMU は止めずに知らせて先へ進む */
+        if (!s->fpu_ready && !s->fpu_warned) {
+            s->fpu_warned = true;
+            warn_report("hobicom: CPU%d read FPU RESULT (0x02000070) before any FPU operation; "
+                        "real hardware hangs here", s->cs->cpu_index);
+        }
+        return s->fpu_result;
     case 0x14: return s->fpu_status & 0x1f;
     default:   return 0;                                 /* 0x18-0x1F reserved */
     }
